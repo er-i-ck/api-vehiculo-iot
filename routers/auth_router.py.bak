@@ -1,0 +1,102 @@
+﻿from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
+from database.connection import Database
+from services.auth_service import (
+    verify_password,
+    crear_sesion_usuario,
+    revocar_token,
+    get_current_actor,
+)
+from services.auditoria_service import registrar_auditoria
+
+router = APIRouter(prefix="/auth", tags=["Autenticación y Roles"])
+
+
+class LoginRequest(BaseModel):
+    correo: str = Field(..., examples=["admin@excavadora.iot"])
+    password: str = Field(..., min_length=4, examples=["Admin2026!"])
+
+
+@router.post("/login")
+def login(datos: LoginRequest):
+    conn = Database().get_connection()
+    if not conn:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible")
+
+    try:
+        cur = conn.cursor(dictionary=True)
+        cur.execute(
+            """
+            SELECT u.id_usuario, u.nombre, u.correo, u.password_hash, u.activo, r.clave AS rol
+            FROM usuarios u
+            JOIN roles r ON r.id_rol = u.id_rol
+            WHERE LOWER(u.correo) = LOWER(%s)
+            LIMIT 1
+            """,
+            (datos.correo.strip(),),
+        )
+        user = cur.fetchone()
+        cur.close()
+    finally:
+        conn.close()
+
+    if not user or not user["activo"] or not verify_password(datos.password, user["password_hash"]):
+        registrar_auditoria(
+            accion="LOGIN_FALLIDO",
+            recurso="auth",
+            resultado="RECHAZADO",
+            detalle={"correo": datos.correo.strip()},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Credenciales inválidas o cuenta inactiva.",
+        )
+
+    token, expira_en = crear_sesion_usuario(user["id_usuario"])
+    registrar_auditoria(
+        accion="LOGIN",
+        recurso="auth",
+        resultado="EXITO",
+        id_usuario=user["id_usuario"],
+        detalle={"rol": user["rol"]},
+    )
+
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "expira_en": expira_en,
+        "usuario": {
+            "id_usuario": user["id_usuario"],
+            "nombre": user["nombre"],
+            "correo": user["correo"],
+            "rol": user["rol"],
+        },
+    }
+
+
+@router.get("/me")
+def obtener_sesion_actual(actor: dict = Depends(get_current_actor)):
+    return {
+        "tipo": actor["tipo"],
+        "id_usuario": actor["id_usuario"],
+        "id_sesion_invitado": actor["id_sesion_invitado"],
+        "nombre": actor["nombre"],
+        "correo": actor["correo"],
+        "rol": actor["rol"],
+        "id_vehiculo_reservado": actor["id_vehiculo_reservado"],
+        "comandos_permitidos": actor["comandos_permitidos"],
+        "expira_en": actor["expira_en"],
+    }
+
+
+@router.post("/logout")
+def logout(actor: dict = Depends(get_current_actor)):
+    revocar_token(actor["raw_token"])
+    registrar_auditoria(
+        accion="LOGOUT",
+        recurso="auth",
+        resultado="EXITO",
+        id_usuario=actor["id_usuario"],
+        id_sesion_invitado=actor["id_sesion_invitado"],
+    )
+    return {"status": "ok", "mensaje": "Sesión cerrada e invalidada correctamente."}
