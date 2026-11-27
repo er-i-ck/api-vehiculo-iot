@@ -1,15 +1,28 @@
-﻿from fastapi import APIRouter, Depends, HTTPException
+﻿from fastapi import APIRouter, Depends, HTTPException, status
 from database.connection import Database
 from models.schemas import ComandoCreate, ComandoUpdate
 from services.auditoria_service import registrar_auditoria
-from services.auth_service import get_current_actor, require_admin, verificar_permiso_vehiculo
+from services.auth_service import get_current_actor, verificar_permiso_vehiculo
 
 router = APIRouter(prefix="/comandos", tags=["Comandos"])
 db = Database()
 
 
+def _validar_permiso_gestion_comando(actor: dict, id_vehiculo: int):
+    """Permite gestionar comandos a ADMIN (cualquier unidad) y a USUARIO (solo sus unidades)."""
+    rol = actor.get("rol")
+    if rol not in ("ADMIN", "USUARIO"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Solo administradores y usuarios registrados pueden gestionar movimientos.",
+        )
+    if rol == "USUARIO":
+        verificar_permiso_vehiculo(actor, id_vehiculo, modo="operar")
+
+
 @router.post("/")
-def crear_comando(comando: ComandoCreate, actor: dict = Depends(require_admin)):
+def crear_comando(comando: ComandoCreate, actor: dict = Depends(get_current_actor)):
+    _validar_permiso_gestion_comando(actor, comando.id_vehiculo)
     conexion = db.get_connection()
     if not conexion:
         raise HTTPException(status_code=503, detail="Base de datos no disponible.")
@@ -53,11 +66,20 @@ def obtener_comandos(id_vehiculo: int, actor: dict = Depends(get_current_actor))
 
 
 @router.post("/actualizar/{id_comando}")
-def actualizar_comando(id_comando: int, comando: ComandoUpdate, actor: dict = Depends(require_admin)):
+def actualizar_comando(id_comando: int, comando: ComandoUpdate, actor: dict = Depends(get_current_actor)):
     conexion = db.get_connection()
     if not conexion:
         raise HTTPException(status_code=503, detail="Base de datos no disponible.")
     try:
+        cur_check = conexion.cursor(dictionary=True)
+        cur_check.execute("SELECT id_vehiculo FROM comandos WHERE id_comando = %s LIMIT 1", (id_comando,))
+        fila = cur_check.fetchone()
+        cur_check.close()
+        if not fila:
+            raise HTTPException(status_code=404, detail="Comando no encontrado.")
+
+        _validar_permiso_gestion_comando(actor, fila["id_vehiculo"])
+
         cursor = conexion.cursor()
         cursor.callproc("sp_actualizar_comando", (id_comando, comando.nombre, comando.codigo, comando.descripcion, comando.activo))
         conexion.commit()
@@ -66,6 +88,7 @@ def actualizar_comando(id_comando: int, comando: ComandoUpdate, actor: dict = De
             accion="ACTUALIZAR_COMANDO",
             recurso=f"comando:{id_comando}",
             id_usuario=actor["id_usuario"],
+            id_vehiculo=fila["id_vehiculo"],
             detalle={"nombre": comando.nombre, "codigo": comando.codigo, "activo": comando.activo},
         )
         return {"status": "success", "mensaje": "Comando actualizado"}
@@ -74,22 +97,30 @@ def actualizar_comando(id_comando: int, comando: ComandoUpdate, actor: dict = De
 
 
 @router.post("/eliminar/{id_comando}")
-def eliminar_comando(id_comando: int, actor: dict = Depends(require_admin)):
+def eliminar_comando(id_comando: int, actor: dict = Depends(get_current_actor)):
     """Baja lógica del comando para proteger la integridad referencial del historial."""
     conexion = db.get_connection()
     if not conexion:
         raise HTTPException(status_code=503, detail="Base de datos no disponible.")
     try:
+        cur_check = conexion.cursor(dictionary=True)
+        cur_check.execute("SELECT id_vehiculo FROM comandos WHERE id_comando = %s LIMIT 1", (id_comando,))
+        fila = cur_check.fetchone()
+        cur_check.close()
+        if not fila:
+            raise HTTPException(status_code=404, detail="Comando no encontrado.")
+
+        _validar_permiso_gestion_comando(actor, fila["id_vehiculo"])
+
         cursor = conexion.cursor()
         cursor.execute("UPDATE comandos SET activo = 0 WHERE id_comando = %s", (id_comando,))
-        if cursor.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Comando no encontrado.")
         conexion.commit()
         cursor.close()
         registrar_auditoria(
             accion="BAJA_LOGICA_COMANDO",
             recurso=f"comando:{id_comando}",
             id_usuario=actor["id_usuario"],
+            id_vehiculo=fila["id_vehiculo"],
         )
         return {"status": "success", "mensaje": "Comando desactivado mediante baja lógica"}
     finally:
