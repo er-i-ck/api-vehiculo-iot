@@ -1,10 +1,12 @@
-﻿from typing import List, Optional
+﻿from datetime import datetime, timedelta, timezone
+from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field
 from database.connection import Database
 from services.auth_service import get_current_actor, hash_password, require_admin
 from services.auditoria_service import registrar_auditoria
+from services.ws_manager import manager
 
 router = APIRouter(tags=["Administración Comercial y Mis Vehículos"])
 
@@ -81,6 +83,11 @@ class AsignacionCreate(BaseModel):
 
 class LiberarUnidadRequest(BaseModel):
     nuevo_estado: str = Field(default="DISPONIBLE")
+
+
+class SolicitudSoporte(BaseModel):
+    activar: bool
+    minutos: int = Field(default=30, ge=5, le=120)
 
 
 def _get_conn():
@@ -310,6 +317,7 @@ def listar_unidades(
             SELECT v.id_vehiculo, v.codigo_serie, v.nombre, v.id_modelo,
                    m.codigo_modelo, m.nombre AS modelo_nombre,
                    v.descripcion, v.microcontrolador, v.activo, v.estado_operativo, v.fecha_registro,
+                   v.soporte_activo, v.soporte_expira_en,
                    a.id_usuario AS propietario_id, u.nombre AS propietario_nombre, u.correo AS propietario_correo,
                    e.fecha_actualizacion AS ultimo_reporte_rds
             FROM vehiculos v
@@ -471,7 +479,10 @@ def desactivar_unidad_baja_logica(id_vehiculo: int, actor: dict = Depends(requir
         if not veh:
             raise HTTPException(status_code=404, detail="Unidad física no encontrada.")
 
-        cur.execute("UPDATE vehiculos SET activo = 0, estado_operativo = 'INACTIVO' WHERE id_vehiculo = %s", (id_vehiculo,))
+        cur.execute(
+            "UPDATE vehiculos SET activo = 0, estado_operativo = 'INACTIVO', soporte_activo = 0, soporte_expira_en = NULL WHERE id_vehiculo = %s",
+            (id_vehiculo,),
+        )
         cur.execute("UPDATE asignaciones_vehiculo SET activo = 0, fecha_fin = UTC_TIMESTAMP() WHERE id_vehiculo = %s AND activo = 1", (id_vehiculo,))
         cur.execute("UPDATE sesiones_invitado SET activa = 0 WHERE id_vehiculo = %s AND activa = 1", (id_vehiculo,))
         conn.commit()
@@ -622,7 +633,10 @@ def asignar_unidad_a_cliente(datos: AsignacionCreate, actor: dict = Depends(requ
         )
         id_asignacion = cur.lastrowid
 
-        cur.execute("UPDATE vehiculos SET estado_operativo = 'VENDIDO' WHERE id_vehiculo = %s", (datos.id_vehiculo,))
+        cur.execute(
+            "UPDATE vehiculos SET estado_operativo = 'VENDIDO', soporte_activo = 0, soporte_expira_en = NULL WHERE id_vehiculo = %s",
+            (datos.id_vehiculo,),
+        )
         conn.commit()
         cur.close()
 
@@ -666,7 +680,10 @@ def liberar_unidad(id_vehiculo: int, datos: LiberarUnidadRequest, actor: dict = 
             "UPDATE asignaciones_vehiculo SET activo = 0, fecha_fin = UTC_TIMESTAMP() WHERE id_vehiculo = %s AND activo = 1",
             (id_vehiculo,),
         )
-        cur.execute("UPDATE vehiculos SET estado_operativo = %s WHERE id_vehiculo = %s", (nuevo_est, id_vehiculo))
+        cur.execute(
+            "UPDATE vehiculos SET estado_operativo = %s, soporte_activo = 0, soporte_expira_en = NULL WHERE id_vehiculo = %s",
+            (nuevo_est, id_vehiculo),
+        )
         conn.commit()
         cur.close()
 
@@ -735,20 +752,34 @@ def consultar_auditoria(
 
 
 # ==========================
-# MIS VEHÍCULOS (FILTRADO POR ROL Y PROPIEDAD)
+# MIS VEHÍCULOS (FILTRADO POR ROL, PROPIEDAD Y MODO SOPORTE)
 # ==========================
 @router.get("/mis-vehiculos")
 def obtener_mis_vehiculos(actor: dict = Depends(get_current_actor)):
     conn = _get_conn()
     try:
         cur = conn.cursor(dictionary=True)
+        # Limpiar soportes expirados automáticamente
+        cur.execute(
+            """
+            UPDATE vehiculos
+            SET soporte_activo = 0, soporte_expira_en = NULL
+            WHERE soporte_activo = 1
+              AND soporte_expira_en IS NOT NULL
+              AND soporte_expira_en <= UTC_TIMESTAMP()
+            """
+        )
+        conn.commit()
+
         rol = actor["rol"]
 
         if rol == "USUARIO":
             cur.execute(
                 """
                 SELECT v.id_vehiculo, v.codigo_serie, v.nombre, v.id_modelo,
-                       m.codigo_modelo, m.nombre AS modelo_nombre, v.estado_operativo, v.microcontrolador
+                       m.codigo_modelo, m.nombre AS modelo_nombre, v.estado_operativo, v.microcontrolador,
+                       v.soporte_activo, v.soporte_expira_en,
+                       (v.soporte_activo = 1 AND (v.soporte_expira_en IS NULL OR v.soporte_expira_en > UTC_TIMESTAMP())) AS soporte_vigente
                 FROM asignaciones_vehiculo a
                 JOIN vehiculos v ON v.id_vehiculo = a.id_vehiculo
                 LEFT JOIN modelos_comerciales m ON m.id_modelo = v.id_modelo
@@ -762,7 +793,8 @@ def obtener_mis_vehiculos(actor: dict = Depends(get_current_actor)):
             cur.execute(
                 """
                 SELECT v.id_vehiculo, v.codigo_serie, v.nombre, v.id_modelo,
-                       m.codigo_modelo, m.nombre AS modelo_nombre, v.estado_operativo, v.microcontrolador
+                       m.codigo_modelo, m.nombre AS modelo_nombre, v.estado_operativo, v.microcontrolador,
+                       0 AS soporte_activo, NULL AS soporte_expira_en, 0 AS soporte_vigente
                 FROM vehiculos v
                 LEFT JOIN modelos_comerciales m ON m.id_modelo = v.id_modelo
                 WHERE v.id_vehiculo = %s AND v.activo = 1
@@ -770,23 +802,34 @@ def obtener_mis_vehiculos(actor: dict = Depends(get_current_actor)):
                 (actor["id_vehiculo_reservado"],),
             )
             unidades = cur.fetchall()
-        else:  # ADMIN: solo unidades no vendidas a otros clientes (exhibición / disponibles / propias)
+        else:  # ADMIN: unidades sin propietario, propias o con soporte activo autorizado
             cur.execute(
                 """
                 SELECT v.id_vehiculo, v.codigo_serie, v.nombre, v.id_modelo,
-                       m.codigo_modelo, m.nombre AS modelo_nombre, v.estado_operativo, v.microcontrolador
+                       m.codigo_modelo, m.nombre AS modelo_nombre, v.estado_operativo, v.microcontrolador,
+                       v.soporte_activo, v.soporte_expira_en,
+                       (v.soporte_activo = 1 AND (v.soporte_expira_en IS NULL OR v.soporte_expira_en > UTC_TIMESTAMP())) AS soporte_vigente,
+                       a.id_usuario AS propietario_id,
+                       u_prop.nombre AS propietario_nombre
                 FROM vehiculos v
                 LEFT JOIN modelos_comerciales m ON m.id_modelo = v.id_modelo
                 LEFT JOIN asignaciones_vehiculo a ON a.id_vehiculo = v.id_vehiculo AND a.activo = 1
+                LEFT JOIN usuarios u_prop ON u_prop.id_usuario = a.id_usuario
                 WHERE v.activo = 1
-                  AND (v.estado_operativo <> 'VENDIDO' OR a.id_usuario = %s)
-                ORDER BY v.id_vehiculo ASC
+                  AND (
+                    a.id_usuario IS NULL
+                    OR a.id_usuario = %s
+                    OR (v.soporte_activo = 1 AND (v.soporte_expira_en IS NULL OR v.soporte_expira_en > UTC_TIMESTAMP()))
+                  )
+                ORDER BY soporte_vigente DESC, v.id_vehiculo ASC
                 """,
                 (actor["id_usuario"],),
             )
             unidades = cur.fetchall()
 
         for u in unidades:
+            if u.get("soporte_expira_en") and isinstance(u["soporte_expira_en"], datetime):
+                u["soporte_expira_en"] = u["soporte_expira_en"].replace(tzinfo=timezone.utc).isoformat()
             if rol == "INVITADO":
                 u["comandos_permitidos"] = actor["comandos_permitidos"] or [1, 2, 3, 4, 5]
             else:
@@ -804,3 +847,102 @@ def obtener_mis_vehiculos(actor: dict = Depends(get_current_actor)):
         return jsonable_encoder(unidades)
     finally:
         conn.close()
+
+
+@router.post("/vehiculos/{id_vehiculo}/soporte")
+async def configurar_soporte_vehiculo(
+    id_vehiculo: int,
+    datos: SolicitudSoporte,
+    actor: dict = Depends(get_current_actor),
+):
+    """El usuario propietario activa/revoca acceso temporal de soporte para el Admin; el Admin puede finalizarlo."""
+    rol = actor["rol"]
+    if rol not in ("USUARIO", "ADMIN"):
+        raise HTTPException(status_code=403, detail="Solo propietarios o administradores pueden gestionar el modo soporte.")
+
+    conn = _get_conn()
+    resultado = None
+    notificar_revocacion = False
+
+    try:
+        cur = conn.cursor(dictionary=True)
+        cur.execute("SELECT id_vehiculo, nombre, activo FROM vehiculos WHERE id_vehiculo = %s", (id_vehiculo,))
+        veh = cur.fetchone()
+        if not veh or not veh["activo"]:
+            cur.close()
+            raise HTTPException(status_code=404, detail="Vehículo no encontrado o inactivo.")
+
+        if rol == "USUARIO":
+            cur.execute(
+                """
+                SELECT id_asignacion FROM asignaciones_vehiculo
+                WHERE id_vehiculo = %s AND id_usuario = %s AND activo = 1
+                LIMIT 1
+                """,
+                (id_vehiculo, actor["id_usuario"]),
+            )
+            if not cur.fetchone():
+                cur.close()
+                raise HTTPException(status_code=403, detail="Solo puedes solicitar soporte sobre tus propios vehículos.")
+        elif rol == "ADMIN" and datos.activar:
+            cur.close()
+            raise HTTPException(status_code=403, detail="Solo el propietario del vehículo puede autorizar el modo soporte.")
+
+        if datos.activar:
+            expira_utc = datetime.now(timezone.utc) + timedelta(minutes=datos.minutos)
+            expira_str = expira_utc.strftime("%Y-%m-%d %H:%M:%S")
+            cur.execute(
+                "UPDATE vehiculos SET soporte_activo = 1, soporte_expira_en = %s WHERE id_vehiculo = %s",
+                (expira_str, id_vehiculo),
+            )
+            conn.commit()
+            cur.close()
+            registrar_auditoria(
+                accion="ACTIVAR_SOPORTE",
+                recurso=f"vehiculo:{id_vehiculo}",
+                id_usuario=actor["id_usuario"],
+                id_vehiculo=id_vehiculo,
+                detalle={"minutos": datos.minutos, "expira_en": expira_utc.isoformat()},
+            )
+            resultado = {
+                "status": "ok",
+                "soporte_activo": True,
+                "soporte_expira_en": expira_utc.isoformat(),
+                "mensaje": f"Modo soporte activado por {datos.minutos} min para {veh['nombre']}. El administrador ya puede asistirte.",
+            }
+        else:
+            cur.execute(
+                "UPDATE vehiculos SET soporte_activo = 0, soporte_expira_en = NULL WHERE id_vehiculo = %s",
+                (id_vehiculo,),
+            )
+            conn.commit()
+            cur.close()
+            registrar_auditoria(
+                accion="DESACTIVAR_SOPORTE",
+                recurso=f"vehiculo:{id_vehiculo}",
+                id_usuario=actor["id_usuario"],
+                id_vehiculo=id_vehiculo,
+                detalle={"cerrado_por_rol": rol},
+            )
+            notificar_revocacion = True
+            resultado = {
+                "status": "ok",
+                "soporte_activo": False,
+                "soporte_expira_en": None,
+                "mensaje": f"Modo soporte finalizado para {veh['nombre']}. Acceso del administrador revocado.",
+            }
+    finally:
+        conn.close()
+
+    if notificar_revocacion:
+        await manager.send_message(
+            {
+                "evento": "SOPORTE_REVOCADO",
+                "id_vehiculo": id_vehiculo,
+                "cerrado_por_rol": rol,
+                "mensaje": resultado["mensaje"],
+            },
+            id_vehiculo,
+        )
+
+    return resultado

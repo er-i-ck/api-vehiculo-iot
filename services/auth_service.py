@@ -198,7 +198,15 @@ def verificar_permiso_vehiculo(actor: dict, id_vehiculo: int, modo: str = "opera
         raise HTTPException(status_code=503, detail="Base de datos no disponible")
     try:
         cur = conn.cursor(dictionary=True)
-        cur.execute("SELECT id_vehiculo, estado_operativo, activo FROM vehiculos WHERE id_vehiculo = %s", (id_vehiculo,))
+        cur.execute(
+            """
+            SELECT id_vehiculo, estado_operativo, activo, soporte_activo, soporte_expira_en,
+                   (soporte_activo = 1 AND (soporte_expira_en IS NULL OR soporte_expira_en > UTC_TIMESTAMP())) AS soporte_vigente
+            FROM vehiculos
+            WHERE id_vehiculo = %s
+            """,
+            (id_vehiculo,),
+        )
         veh = cur.fetchone()
         if not veh:
             cur.close()
@@ -223,7 +231,7 @@ def verificar_permiso_vehiculo(actor: dict, id_vehiculo: int, modo: str = "opera
             return
 
         if rol == "ADMIN":
-            if modo == "operar" and veh["estado_operativo"] == "VENDIDO":
+            if modo == "operar":
                 cur.execute(
                     "SELECT id_usuario FROM asignaciones_vehiculo WHERE id_vehiculo = %s AND activo = 1 LIMIT 1",
                     (id_vehiculo,),
@@ -231,10 +239,11 @@ def verificar_permiso_vehiculo(actor: dict, id_vehiculo: int, modo: str = "opera
                 dueno = cur.fetchone()
                 cur.close()
                 if dueno and dueno["id_usuario"] != actor["id_usuario"]:
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="Unidad vendida a un comprador. El administrador no puede operarla sin autorización explícita de soporte.",
-                    )
+                    if not veh.get("soporte_vigente"):
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Unidad asignada a un comprador. El administrador no puede operarla sin autorización explícita de soporte.",
+                        )
                 return
             cur.close()
             return
