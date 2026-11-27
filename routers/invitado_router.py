@@ -10,7 +10,7 @@ from services.auditoria_service import registrar_auditoria
 
 router = APIRouter(prefix="/invitado", tags=["Catálogo Público y Prueba de Invitados"])
 
-COMANDOS_INVITADO_DEFAULT = [1, 2, 3, 4, 5, 8, 9]  # Avanzar, Retroceder, Izq, Der, Parar
+COMANDOS_INVITADO_DEFAULT = [1, 2, 3, 4, 5, 8, 9, 12, 13]  # Avanzar, Retroceder, Izq, Der, Parar, Diag, Encender, Apagar
 DURACION_MIN_SEG = 30
 DURACION_MAX_SEG = 180
 
@@ -206,4 +206,3 @@ def finalizar_sesion_invitado(actor: dict = Depends(get_current_actor)):
         return {"status": "ok", "mensaje": "Sesión temporal de invitado finalizada y unidad liberada."}
     finally:
         conn.close()
-

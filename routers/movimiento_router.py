@@ -25,14 +25,14 @@ async def registrar_movimiento(
 
     try:
         cur = conn.cursor(dictionary=True)
-        # Resolver el comando por id_comando exacto o por codigo dentro del vehículo
+        # Resolver el comando priorizando codigo exacto sobre id_comando dentro del vehículo
         cur.execute(
             """
             SELECT c.id_comando, c.codigo, c.nombre, v.id_modelo
             FROM comandos c
             JOIN vehiculos v ON v.id_vehiculo = c.id_vehiculo
-            WHERE c.id_vehiculo = %s AND c.activo = 1 AND (c.id_comando = %s OR c.codigo = %s)
-            ORDER BY (c.id_comando = %s) DESC
+            WHERE c.id_vehiculo = %s AND c.activo = 1 AND (c.codigo = %s OR c.id_comando = %s)
+            ORDER BY (c.codigo = %s) DESC
             LIMIT 1
             """,
             (movimiento.id_vehiculo, movimiento.id_comando, movimiento.id_comando, movimiento.id_comando),
